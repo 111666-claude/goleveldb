@@ -193,8 +193,16 @@ func (w *Writer) writeBlock(buf *util.Buffer, compression opt.Compression) (bh b
 	binary.LittleEndian.PutUint32(b[n:], checksum)
 
 	// Write the buffer to the file.
-	_, err = w.writer.Write(b)
-	if err != nil {
+	nw, werr := w.writer.Write(b)
+	if werr != nil {
+		err = werr
+		return
+	}
+	if nw < len(b) {
+		// A short write leaves a truncated block on disk. Report it as an
+		// error and don't record a handle or advance the offset, since the
+		// block never fully landed.
+		err = io.ErrShortWrite
 		return
 	}
 	bh = blockHandle{w.offset, uint64(len(b) - blockTrailerLen)}
@@ -259,11 +267,13 @@ func (w *Writer) Append(key, value []byte) error {
 	}
 
 	if err := w.flushPendingBH(key); err != nil {
-		return err
+		w.err = err
+		return w.err
 	}
 	// Append key/value pair to the data block.
 	if err := w.dataBlock.append(key, value); err != nil {
-		return err
+		w.err = err
+		return w.err
 	}
 	// Add key to the filter block.
 	w.filterBlock.add(key)
@@ -326,13 +336,15 @@ func (w *Writer) Close() error {
 		}
 	}
 	if err := w.flushPendingBH(nil); err != nil {
-		return err
+		w.err = err
+		return w.err
 	}
 
 	// Write the filter block.
 	var filterBH blockHandle
 	if err := w.filterBlock.finish(); err != nil {
-		return err
+		w.err = err
+		return w.err
 	}
 	if buf := &w.filterBlock.buf; buf.Len() > 0 {
 		filterBH, w.err = w.writeBlock(buf, opt.NoCompression)
@@ -346,11 +358,13 @@ func (w *Writer) Close() error {
 		key := []byte("filter." + w.filter.Name())
 		n := encodeBlockHandle(w.scratch[:20], filterBH)
 		if err := w.dataBlock.append(key, w.scratch[:n]); err != nil {
-			return err
+			w.err = err
+			return w.err
 		}
 	}
 	if err := w.dataBlock.finish(); err != nil {
-		return err
+		w.err = err
+		return w.err
 	}
 	metaindexBH, err := w.writeBlock(&w.dataBlock.buf, w.compression)
 	if err != nil {
@@ -360,7 +374,8 @@ func (w *Writer) Close() error {
 
 	// Write the index block.
 	if err := w.indexBlock.finish(); err != nil {
-		return err
+		w.err = err
+		return w.err
 	}
 	indexBH, err := w.writeBlock(&w.indexBlock.buf, w.compression)
 	if err != nil {
@@ -376,8 +391,15 @@ func (w *Writer) Close() error {
 	n := encodeBlockHandle(footer, metaindexBH)
 	encodeBlockHandle(footer[n:], indexBH)
 	copy(footer[footerLen-len(magic):], magic)
-	if _, err := w.writer.Write(footer); err != nil {
+	nw, err := w.writer.Write(footer)
+	if err != nil {
 		w.err = err
+		return w.err
+	}
+	if nw != footerLen {
+		// The footer never fully landed; the table is truncated. Don't
+		// account for it in the written size.
+		w.err = io.ErrShortWrite
 		return w.err
 	}
 	w.offset += footerLen

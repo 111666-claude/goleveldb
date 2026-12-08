@@ -397,10 +397,29 @@ func (w *Writer) fillHeader(last bool) {
 	binary.LittleEndian.PutUint16(w.buf[w.i+4:w.i+6], uint16(w.j-w.i-headerSize))
 }
 
+// write writes p to the underlying writer, converting a short write (n <
+// len(p) with a nil error) into io.ErrShortWrite. It returns the number of
+// bytes that actually landed in the underlying writer so that partially
+// written data is never mistaken for a successful write.
+func (w *Writer) write(p []byte) (n int, err error) {
+	n, err = w.w.Write(p)
+	if err == nil && n < len(p) {
+		err = io.ErrShortWrite
+	}
+	return
+}
+
 // writeBlock writes the buffered block to the underlying writer, and reserves
 // space for the next chunk's header.
 func (w *Writer) writeBlock() {
-	_, w.err = w.w.Write(w.buf[w.written:])
+	var n int
+	n, w.err = w.write(w.buf[w.written:])
+	w.written += n
+	if w.err != nil {
+		// Keep the unwritten portion buffered so that Size only reflects
+		// bytes that actually reached the underlying writer.
+		return
+	}
 	w.i = 0
 	w.j = headerSize
 	w.written = 0
@@ -417,8 +436,9 @@ func (w *Writer) writePending() {
 		w.fillHeader(true)
 		w.pending = false
 	}
-	_, w.err = w.w.Write(w.buf[w.written:w.j])
-	w.written = w.j
+	n, err := w.write(w.buf[w.written:w.j])
+	w.written += n
+	w.err = err
 }
 
 // Close finishes the current journal and closes the writer.
@@ -448,13 +468,14 @@ func (w *Writer) Flush() error {
 }
 
 // Reset resets the journal writer, allows reuse of the journal writer. Reset
-// will also closes the journal writer if not already.
+// will also closes the journal writer if not already. It returns the last
+// accumulated error, if any.
 func (w *Writer) Reset(writer io.Writer) (err error) {
 	w.seq++
 	if w.err == nil {
 		w.writePending()
-		err = w.err
 	}
+	err = w.err
 	w.w = writer
 	w.f, _ = writer.(flusher)
 	w.i = 0
@@ -499,6 +520,11 @@ func (w *Writer) Next() (io.Writer, error) {
 func (w *Writer) Size() int64 {
 	if w == nil {
 		return 0
+	}
+	if w.err != nil {
+		// Only account for bytes that have actually been written; buffered or
+		// partially written data must not be counted as durable.
+		return w.blockNumber*blockSize + int64(w.written)
 	}
 	return w.blockNumber*blockSize + int64(w.j)
 }
